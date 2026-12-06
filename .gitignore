@@ -1,0 +1,14 @@
+# Segredos, certificados e variáveis de ambiente
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs e dumps de depuração do n8n (podem conter credenciais ou dados de clientes)
+logs/
+exec_*.json
+
+# Arquivos de sistema operacional
+.DS_Store
+Thumbs.db
