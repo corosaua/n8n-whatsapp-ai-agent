@@ -67,6 +67,18 @@
 >   2. **Contrato REST Único (`POST /api/integrations/leads/upsert`):** O sub-workflow de integração foi simplificado de ~22 nós para **9 nós** (`Tool - Cadastrar Lead CRM`), enviando os campos coletados + foto em Base64 do Redis em uma única requisição autenticada via header `X-API-Key`.
 > - **Benefícios:** Menor latência, infraestrutura enxuta, manutenção drasticamente mais simples no n8n e facilidade para plugar qualquer backend/CRM que implemente o contrato de *upsert*.
 
+#### ADR-006: Pausa Automática da IA por Intervenção Humana via `fromMe` + Redis TTL 48h
+
+> [!TIP]
+>
+> - **Contexto:** Após a triagem inicial e o cadastro no CRM externo, a equipe comercial utiliza o mesmo número de WhatsApp conectado à Evolution API para negociar com os clientes. Como o workflow descartava eventos `fromMe: true` e mantinha a IA ativa, o agente continuava respondendo ao cliente simultaneamente ao atendente humano.
+> - **Solução Adotada:**
+>   1. **Normalização e Bifurcação na Entrada (`Normalizar Entrada e Filtrar Grupos` + `Mensagem do Vendedor?`):** Substituição do filtro simples de entrada. Descarta `connection.update`, grupos (`@g.us`), broadcasts e newsletters, resolve o telefone priorizando `@s.whatsapp.net` entre `key.remoteJid` e `key.remoteJidAlt` (suporte a `@lid`) e separa `fromMe: true` (atendente/eco) de `fromMe: false` (cliente).
+>   2. **Proteção Anti-Eco e Anti-Race Condition (`msg_ia:<messageId>` + `Wait 2s`):** Todos os 4 nós de envio da IA (`Responder no WhatsApp`, `Enviar Enquete WhatsApp`, `Fallback Enquete em Texto`, `Mensagem Contingência WhatsApp`) e o alerta WhatsApp do workflow `<WORKFLOW_ALERTA_ID>` registram em paralelo `msg_ia:<key.id> = 1` no Redis (TTL `120s`). No ramo `fromMe: true`, apenas mensagens humanas de conteúdo (texto, mídia, áudio, documento, sticker, localização, contato e `ephemeralMessage` com conteúdo) seguem por `Aguardar Registro IA` (`Wait 2s`) → `Consultar ID Mensagem IA`. Se `msg_ia:<id>` existir, o eco é ignorado silenciosamente.
+>   3. **Trava Deslizante de 48h (*Sliding TTL*):** Quando `fromMe: true` não corresponde a `msg_ia:<id>`, o nó `Pausar IA por 48h` grava `ia_pausada:<telefone>` no Redis com TTL `172800s` (48 horas). Cada nova mensagem do atendente humano renova automaticamente o contador para +48h.
+>   4. **Portão de Silêncio na Entrada do Cliente (`Verificar Pausa IA` + `Descartar se IA Pausada`):** Antes de acionar transcrição de áudio (Whisper) ou LLM (Gemini/Groq), o fluxo consulta `ia_pausada:<telefone>`. Se ativa, encerra silenciosamente com custo zero. A IA continua respondendo dúvidas pós-cadastro até que o atendente envie a primeira mensagem.
+> - **Benefícios:** Eliminação total de respostas simultâneas IA + atendente sem alterar a rotina comercial, compatibilidade com Android, iOS, WhatsApp Web e Desktop, custo zero de infraestrutura extra e retomada automática após 48h sem interação humana.
+
 ---
 
 ## 1. Regras de Negócio e Matriz de Triagem (Exemplo: Serviços Técnicos — TechServ)
@@ -213,7 +225,7 @@ ENCERRAMENTO DA TRIAGEM E REGRA ANTI-DUPLICAÇÃO:
 | **Serviço / Contêiner** | **Imagem Docker** | **Porta / Rota** | **Papel na Arquitetura** |
 | --- | --- | --- | --- |
 | `automacao_postgres` | `postgres:15-alpine` | Interna (`5432`) | Persistência do n8n (schema `n8n`) e instâncias da Evolution API (schema `evolution`). |
-| `automacao_redis` | `redis:7-alpine` | Interna (`6379`) | Cache/fila da Evolution API e persistência do n8n: memória conversacional (`chat_mem:<telefone>`, TTL 7 dias), buffer temporário de fotos (`foto_lead:<telefone>`) e estado pós-cadastro (`lead_cadastrado:<telefone>`). |
+| `automacao_redis` | `redis:7-alpine` | Interna (`6379`) | Cache/fila da Evolution API e persistência do n8n: memória conversacional (`chat_mem:<telefone>`, TTL 7 dias), buffer temporário de fotos (`foto_lead:<telefone>`), estado pós-cadastro (`lead_cadastrado:<telefone>`), trava de intervenção humana (`ia_pausada:<telefone>`, TTL 48h renovável) e controle anti-eco de envios da IA (`msg_ia:<messageId>`, TTL 120s). |
 | `automacao_evolution` | `evoapicloud/evolution-api:v2.3.7` | `8080` (Webhook em `http://n8n:5678/webhook/whatsapp`) | Gateway WhatsApp Baileys. Encaminha `MESSAGES_UPSERT` para o n8n e fornece mídia em Base64 (fotos e áudios). |
 | `automacao_n8n` | `n8nio/n8n:latest` | `5678` (Trigger ativo 24/7) | Orquestrador visual. Memória Redis de 14 turnos (TTL 7 dias), transcrição Groq Whisper, Gemini + Contingência Groq (`openai/gpt-oss-120b`), Fallback Humano, Tool CRM REST e Error Workflow ativo. |
 | `automacao_caddy` | `caddy:2-alpine` | `80`, `443` (Produção) | Proxy reverso com HTTPS automático via Let's Encrypt para `{$N8N_DOMAIN}` e `{$EVO_DOMAIN}`. |
@@ -228,13 +240,14 @@ ENCERRAMENTO DA TRIAGEM E REGRA ANTI-DUPLICAÇÃO:
   1. Em falha do Gemini (`onError: continueErrorOutput`), o fluxo redireciona automaticamente para `Agente de Contingência (Groq)` usando **`openai/gpt-oss-120b`** (compartilhando o mesmo System Prompt e memória Redis).
   2. Se o agente de contingência também falhar (`continueErrorOutput`), dispara `Mensagem Contingência WhatsApp` informando instabilidade momentânea e acionamento da equipe humana.
 - **Sanitização e Enquetes Interativas (`sendPoll`):** Os dois agentes (Gemini e Groq) convergem para o nó `Preparar Resposta e Enquete` (Code), que sanitiza `**` → `*`, remove eventuais tags `[[ENQUETE:...]]` do texto e monta o payload determinístico das 4 enquetes com `selectableCount: 1` e emojis UTF-8. O roteamento segue `Tem Texto para Enviar?` → `Responder no WhatsApp` (`/message/sendText`) → `Tem Enquete para Enviar?` → `Enviar Enquete WhatsApp` (`/message/sendPoll`, com `onError: continueErrorOutput` → `Fallback Enquete em Texto`). Na entrada, o nó de mapeamento extrai votos de `pollUpdateMessage.vote.selectedOptions[0]` (ou `pollUpdates`) e `Mensagem Válida?` descarta eventos vazios ou desmarcações de voto.
+- **Controle de Handover Humano (Pausa Automática 48h):** `Normalizar Entrada e Filtrar Grupos` normaliza `@lid`/`@s.whatsapp.net` e roteia via `Mensagem do Vendedor?`: mensagens `fromMe: true` passam por `É Mensagem Humana?` → `Aguardar Registro IA` (`Wait 2s`) → `Consultar ID Mensagem IA` (`msg_ia:<id>`) → `Confirmar Intervenção Humana` → `Pausar IA por 48h` (`ia_pausada:<telefone>`, TTL `172800s` renovável). Mensagens do cliente (`fromMe: false`) consultam `Verificar Pausa IA` → `Descartar se IA Pausada` antes do pipeline de áudio/IA. Em paralelo, os 4 nós de envio da IA alimentam `Extrair ID Mensagem IA` → `Registrar ID Mensagem IA` (`msg_ia:<key.id>`, TTL `120s`).
 - **Error Workflow Vinculado:** `<WORKFLOW_ALERTA_ID>` (dispara automaticamente em exceções não tratadas).
 
 ### 4.2. Fluxo Dedicado de Falhas: `Alerta de Falha - Workflows n8n` (`<WORKFLOW_ALERTA_ID>`)
 
 - **Gatilho:** `n8n-nodes-base.errorTrigger` (escuta erros em produção).
 - **Disparo em Paralelo (Redundância Dupla):**
-  1. **WhatsApp Instantâneo:** Nó HTTP Request acionando a Evolution API (`POST /message/sendText/<INSTANCE_NAME>`) para o número de suporte técnico (`<TELEFONE_SUPORTE>`).
+  1. **WhatsApp Instantâneo:** Nó HTTP Request acionando a Evolution API (`POST /message/sendText/<INSTANCE_NAME>`) para o número de suporte técnico (`<TELEFONE_SUPORTE>`), seguido de `Extrair ID Alerta` → `Registrar ID Alerta no Redis` (`msg_ia:<key.id>`, TTL `120s`) para não pausar acidentalmente o número de suporte.
   2. **E-mail Técnico:** Nó EmailSend autenticado via SMTP (`smtp.seu-provedor.com:587`, `STARTTLS`) com remetente `alertas@seu-dominio.com` e destinatário da equipe técnica.
 
 ### 4.3. Sub-fluxo Determinístico: `Tool - Cadastrar Lead CRM` (`<SUBWORKFLOW_CRM_ID>`)
@@ -259,6 +272,7 @@ ENCERRAMENTO DA TRIAGEM E REGRA ANTI-DUPLICAÇÃO:
 - **Configuração do Webhook na Evolution API:**
   - Aponte para `http://n8n:5678/webhook/whatsapp` (rede interna Docker) com os eventos `MESSAGES_UPSERT` e `CONNECTION_UPDATE` habilitados.
 - **Reconexão do WhatsApp via QR Code:** Em caso de desconexão da sessão, acesse o painel da Evolution API (`/manager`), abra a instância configurada (`atendimento_principal`) e escaneie o novo QR Code.
+- **Reativar IA manualmente antes das 48h (se necessário):** Execute `docker exec automacao_redis redis-cli DEL ia_pausada:<telefone>` (substituindo `<telefone>` pelo número com DDI/DDD). Para consultar o tempo restante de pausa em segundos, execute `docker exec automacao_redis redis-cli TTL ia_pausada:<telefone>`.
 
 ### Checklist de Capacidades Implementadas nesta Arquitetura
 
@@ -274,3 +288,4 @@ ENCERRAMENTO DA TRIAGEM E REGRA ANTI-DUPLICAÇÃO:
 - [x] Integração desacoplada com CRM externo via endpoint REST de *upsert* + anexo de fotos em Base64 e regra anti-duplicação.
 - [x] Workflow centralizado de erros (`Error Trigger`) com Alerta Duplo Redundante (WhatsApp + SMTP).
 - [x] Workflow Watchdog para monitoramento da conexão do WhatsApp.
+- [x] Pausa automática da IA por intervenção humana (`fromMe: true` + proteção anti-eco `msg_ia:<id>` com `Wait 2s` + trava deslizante `ia_pausada:<telefone>` de 48h no Redis).

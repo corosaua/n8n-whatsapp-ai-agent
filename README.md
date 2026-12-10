@@ -29,6 +29,7 @@ flowchart LR
 - **Resiliência de IA em Camadas:** Modelo principal (`gemini-flash-lite-latest`) com failover automático para modelo de contingência na Groq (`openai/gpt-oss-120b`) e fallback para atendimento humano em caso de indisponibilidade dupla.
 - **Enquetes Nativas no WhatsApp (`sendPoll`):** Perguntas fechadas enviadas como enquetes de seleção única (*radio buttons*) com emojis UTF-8, modo híbrido (aceita resposta por clique, texto ou áudio) e fallback automático para lista em texto.
 - **Memória e Anti-Duplicação em Redis:** Histórico conversacional persistido por telefone (`chat_mem:<telefone>`, TTL de 7 dias), buffer de mídia (`foto_lead:<telefone>`) e controle de estado pós-cadastro (`lead_cadastrado:<telefone>`).
+- **Pausa Automática por Intervenção Humana (Handover):** Detecta mensagens enviadas manualmente pela equipe comercial no mesmo WhatsApp (`fromMe: true`), diferencia envios da própria IA via controle anti-eco (`msg_ia:<messageId>`, TTL `120s` + `Wait 2s`) e ativa uma trava deslizante de 48h no Redis (`ia_pausada:<telefone>`, TTL `172800s` renovável), evitando respostas simultâneas entre IA e atendente.
 - **Observabilidade e Continuidade:** Workflow dedicado de erros (`Error Trigger`) com alerta duplo redundante (WhatsApp + SMTP) e Watchdog para monitoramento/reconexão da sessão WhatsApp.
 - **Pronto para Desenvolvimento e Produção:** Compose dedicado para ambiente local e Compose de produção com **Caddy** fornecendo HTTPS automático (Let's Encrypt).
 
@@ -39,7 +40,7 @@ Todos os serviços são orquestrados na rede interna `automacao_net`, com `healt
 | Serviço / Contêiner | Imagem | Porta | Ambiente | Função |
 | --- | --- | --- | --- | --- |
 | `automacao_postgres` | `postgres:15-alpine` | Interna (`5432`) | Local / Prod | Persistência do n8n (schema `n8n`) e da Evolution API (schema `evolution`). |
-| `automacao_redis` | `redis:7-alpine` | Interna (`6379`) | Local / Prod | Cache/fila da Evolution API e persistência do n8n: memória conversacional (`chat_mem:<telefone>`), buffer de fotos (`foto_lead:<telefone>`) e estado pós-cadastro (`lead_cadastrado:<telefone>`). |
+| `automacao_redis` | `redis:7-alpine` | Interna (`6379`) | Local / Prod | Cache/fila da Evolution API e persistência do n8n: memória conversacional (`chat_mem:<telefone>`), buffer de fotos (`foto_lead:<telefone>`), estado pós-cadastro (`lead_cadastrado:<telefone>`), trava de intervenção humana (`ia_pausada:<telefone>`, TTL 48h renovável) e controle anti-eco (`msg_ia:<messageId>`, TTL 120s). |
 | `automacao_evolution` | `evoapicloud/evolution-api:v2.3.7` | `8080:8080` (Local) | Local / Prod | Gateway WhatsApp (Baileys) com webhook para o n8n e download de mídias (fotos e áudios). |
 | `automacao_n8n` | `n8nio/n8n:latest` | `5678:5678` (Local) | Local / Prod | Orquestração do Agente de IA (Gemini + Groq Whisper + contingência Groq + fallback humano), memória Redis, integração CRM REST, Watchdog e workflow de alertas. |
 | `automacao_caddy` | `caddy:2-alpine` | `80` / `443` | Produção | Proxy reverso com emissão e renovação automática de certificados TLS/HTTPS. |
@@ -142,6 +143,7 @@ docker compose down
 
 - **Webhook interno Docker:** na Evolution API, configure o webhook apontando para `http://n8n:5678/webhook/whatsapp` (eventos `MESSAGES_UPSERT` e `CONNECTION_UPDATE`).
 - **Reconexão do WhatsApp:** acesse o Evolution API Manager, selecione a instância configurada e escaneie o QR Code (o workflow Watchdog no n8n também monitora a conexão automaticamente).
+- **Reativar IA manualmente antes das 48h (handover humano):** execute `docker exec automacao_redis redis-cli DEL ia_pausada:<telefone>` para liberar o atendimento imediatamente ou `docker exec automacao_redis redis-cli TTL ia_pausada:<telefone>` para consultar o tempo restante em segundos.
 
 ## Documentação Completa
 
